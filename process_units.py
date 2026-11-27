@@ -517,17 +517,22 @@ class ProcessUnit:
         failed on session-long intensity drift and on the inconsistent crossing
         point along each edge.
 
-        - If a clean stimulus TTL is supplied (XD0 bit 2, same NIDAQ clock), its
-          rising edges define the trial grid; each is snapped to the nearest
-          photodiode transition for the precise (canonical) optical time.
-          Warmup/ramp transitions with no TTL partner are dropped structurally.
+        - If a clean stimulus TTL is supplied (XA7, same NIDAQ clock), it emits a
+          brief (~1-2 ms) pulse at every stimulus onset AND offset, sent once the
+          frame has finished drawing. The pulse rising edges therefore alternate
+          onset, offset, onset, offset...; they are paired ([0::2] = onsets,
+          [1::2] = offsets) and each is snapped to the nearest photodiode
+          transition for the precise (canonical) optical time. (Previously this
+          was XD0 bit 2, a 0.5 s square wave that was high for the duration of
+          the stimulus, so only its onset edges were used.)
         - Otherwise: isolate the longest metronomic (0.5 s) cadence-locked run
           and reconcile it with fix_unexpected_edges / correct_on_off_effects.
 
         Parameters:
         - signal: photodiode signal.
         - trim_front / trim_end: seconds at start/end to exclude.
-        - ttl: optional binary stimulus-TTL trace (same length/clock as signal).
+        - ttl: optional binary stimulus-TTL trace (same length/clock as signal),
+          thresholded from XA7; a pulse at each onset and offset.
 
         Returns (paired_onsets, paired_offsets), seconds on the NIDAQ clock.
         """
@@ -539,47 +544,51 @@ class ProcessUnit:
             return np.array([]), np.array([])
 
         # ---- TTL-grid path (clean TTL present) ----
+        # XA7 emits a brief pulse at EVERY transition, so the rising edges
+        # alternate onset, offset, onset, offset... The recording starts in gray,
+        # so the first pulse is a stimulus onset -> even edges are onsets, odd
+        # edges are offsets. Each is snapped to the nearest photodiode transition
+        # for the precise optical time (falling back to the TTL time itself if
+        # the photodiode dropped that edge).
         if ttl is not None and np.any(ttl):
             ttl_arr = np.asarray(ttl).astype(np.int8)
-            ttl_rise = np.where(np.diff(ttl_arr) == 1)[0] / fs
-            if ttl_rise.size >= 4:
-                d = np.diff(ttl_rise)
-                if np.median(np.abs(d - np.median(d))) < 0.05:  # cadence-locked
+            ttl_pulse = np.where(np.diff(ttl_arr) == 1)[0] / fs
+            # print("TTL pulse times (s):", np.array2string(ttl_pulse, threshold=np.inf, separator=", "))
+            # Debounce
+            if ttl_pulse.size:
+                keep = np.concatenate([[True], np.diff(ttl_pulse) > 0.1])
+                ttl_pulse = ttl_pulse[keep]
+            if ttl_pulse.size >= 4:
+                d = np.diff(ttl_pulse)
+                if np.median(np.abs(d - np.median(d))) < 0.05:  # cadence-locked (~0.5 s spacing)
                     pd_trans = raw_times
-                    onsets, offsets = [], []
                     win = SNAP_WIN_S
-                    for r in ttl_rise:
-                        j = np.searchsorted(pd_trans, r)
+
+                    def _snap(t):
+                        j = np.searchsorted(pd_trans, t)
                         cands = []
                         if j < len(pd_trans):
                             cands.append(pd_trans[j])
                         if j > 0:
                             cands.append(pd_trans[j - 1])
                         if not cands:
-                            continue
-                        pd_on = min(cands, key=lambda x: abs(x - r))
-                        if abs(pd_on - r) > win:
-                            pd_on = r  # photodiode dropped this edge -> use TTL
-                        k = np.searchsorted(pd_trans, pd_on + HALF_PERIOD_S)
-                        off_cands = []
-                        if k < len(pd_trans):
-                            off_cands.append(pd_trans[k])
-                        if k > 0:
-                            off_cands.append(pd_trans[k - 1])
-                        target = pd_on + HALF_PERIOD_S
-                        pd_off = (min(off_cands, key=lambda x: abs(x - target))
-                                  if off_cands else target)
-                        if abs(pd_off - target) > win:
-                            pd_off = target
-                        onsets.append(pd_on)
-                        offsets.append(pd_off)
+                            return t
+                        nearest = min(cands, key=lambda x: abs(x - t))
+                        # photodiode dropped this edge -> fall back to the TTL time
+                        return nearest if abs(nearest - t) <= win else t
 
-                    onsets = np.array(onsets)
-                    offsets = np.array(offsets)
+                    onset_pulses = ttl_pulse[0::2]
+                    offset_pulses = ttl_pulse[1::2]
+                    m = min(len(onset_pulses), len(offset_pulses))
+                    onset_pulses, offset_pulses = onset_pulses[:m], offset_pulses[:m]
+
+                    onsets = np.array([_snap(t) for t in onset_pulses])
+                    offsets = np.array([_snap(t) for t in offset_pulses])
+
                     keep = (onsets >= trim_front) & (offsets <= (len(signal) / fs - trim_end))
                     onsets, offsets = onsets[keep], offsets[keep]
                     print(f"\tDetected {len(onsets)} valid onset-offset pairs "
-                          f"(TTL grid: {len(ttl_rise)} edges).")
+                          f"(TTL pulses: {len(ttl_pulse)}).")
                     return onsets, offsets
 
         # ---- photodiode-only fallback: cadence-lock + Allen reconciliation ----
@@ -731,10 +740,15 @@ class ProcessUnit:
 
             photodiode_signal = self.nidaq_concat.get_traces(channel_ids=['nidq#XA0']).flatten()
 
-            # XD0 is a 16-bit digital word: bit 0 = 1s sync wave, bit 2 = stim TTL
+            # Sync: XD0 digital word, bit 0 = 1 s sync wave
             xd0_raw = self.nidaq_concat.get_traces(channel_ids=['nidq#XD0']).flatten().astype(np.uint16)
             sync_pulse_signal = ((xd0_raw & (1 << 0)) > 0).astype(np.uint8)
-            stim_ttl = ((xd0_raw & (1 << 2)) > 0).astype(np.uint8)  # None-safe: any()==False if unused
+
+            # Stim TTL: now a separate analog channel (XA7), a brief ~1-2 ms pulse
+            # at each stimulus onset AND offset (previously XD0 bit 2, a 0.5 s
+            # square wave). Threshold to binary at 0.5 * max (baseline ~0).
+            stim_analog = self.nidaq_concat.get_traces(channel_ids=['nidq#XA7']).flatten().astype(np.float64)
+            stim_ttl = (stim_analog > (0.5 * stim_analog.max())).astype(np.uint8)
 
             # Detect light onset times (TTL grid when present, else photodiode cadence)
             light_onsets, light_offsets = self.detect_light_transitions(
@@ -752,10 +766,15 @@ class ProcessUnit:
 
             photodiode_signal = self.nidaq_concat.get_traces(channel_ids=['nidq#XA0']).flatten()
 
-            # XD0 is a 16-bit digital word: bit 0 = 1s sync wave, bit 2 = stim TTL
+            # Sync: XD0 digital word, bit 0 = 1 s sync wave
             xd0_raw = self.nidaq_concat.get_traces(channel_ids=['nidq#XD0']).flatten().astype(np.uint16)
             sync_pulse_signal = ((xd0_raw & (1 << 0)) > 0).astype(np.uint8)
-            stim_ttl = ((xd0_raw & (1 << 2)) > 0).astype(np.uint8)
+
+            # Stim TTL: now a separate analog channel (XA7), a brief ~1-2 ms pulse
+            # at each stimulus onset AND offset (previously XD0 bit 2, a 0.5 s
+            # square wave). Threshold to binary at 0.5 * max (baseline ~0).
+            stim_analog = self.nidaq_concat.get_traces(channel_ids=['nidq#XA7']).flatten().astype(np.float64)
+            stim_ttl = (stim_analog > (0.5 * stim_analog.max())).astype(np.uint8)
 
             # Save if enabled
             if self.config["write_concat"]:
@@ -772,10 +791,19 @@ class ProcessUnit:
         self.nidaq_data = {
             "photodiode": photodiode_signal,
             "sync_pulse": sync_pulse_signal,
+            "stim_ttl": stim_ttl,
             "light_onsets": light_onsets,
             "light_offsets": light_offsets,
             "sync_pulses": sync_pulses,
         }
+        # Diagnostics: how many raw TTL pulses were ingested from XA7, and the
+        # recording duration. A clean session should have ~2x trials pulses
+        # (one per onset + one per offset).
+        _fs = self.nidaq_recording.get_sampling_frequency()
+        _n_pulses = int(np.sum(np.diff(stim_ttl.astype(np.int8)) == 1))
+        print(f"\tXA7 stim TTL: {_n_pulses} pulses over "
+              f"{len(photodiode_signal) / _fs:.1f}s "
+              f"-> {len(light_onsets)} onset/offset pairs after pairing.")
         print("NIDAQ data loaded and processed.")
 
     def load_recording(self):
@@ -854,27 +882,10 @@ class ProcessUnit:
 
         print(f"Bits used in XD0: {sorted(used_bits)}")
 
-        sync_trace = (xd0_raw & (1 << 0)) > 0  # Sync signal
-        stim_trace = (xd0_raw & (1 << 2)) > 0  # Stimulus signal
-
-        # Swaps photodiode onset for TTL onset
-        # ---------------------------------------
-        # Detect rising edges of the stimulus TTL (bit 2 of XD0) to get stimulus start times in NIDAQ clock
-        # stim_binary = stim_trace.astype(np.uint8)
-        # stim_rise_idx = np.where(np.diff(stim_binary) == 1)[0] + 1
-        # stim_onsets_nidq = xd0_time[stim_rise_idx]
-        #
-        # # Overwrite the photodiode-based onsets with TTL-based onsets
-        # # Keep offsets as-is (photodiode) so segment ends still come from measured light offset
-        # # todo this block breaks code from before the ttl was used, make it conditional
-        # if hasattr(self, "nidaq_data"):
-        #     self.nidaq_data["light_onsets"] = stim_onsets_nidq
-        # else:
-        #     # safety fallback, but in your call order load_nidaq() already ran so nidaq_data exists
-        #     self.nidaq_data = {
-        #         "light_onsets": stim_onsets_nidq,
-        #     }
-        # ------------------------------------
+        sync_trace = (xd0_raw & (1 << 0)) > 0  # Sync signal (bit 0)
+        # NOTE: the stim TTL no longer lives on XD0 (it moved to analog XA7 and is
+        # handled in load_nidaq / detect_light_transitions). Alignment only uses
+        # the sync wave and the AP SY0 trace, so nothing is read for stim here.
 
         xd0_time = np.arange(len(sync_trace)) / nidq_fs
 
@@ -883,7 +894,6 @@ class ProcessUnit:
             "ap": {"trace": sy0_trace, "time": sy0_time, "fs": ap_fs},
             "nidq": {
                 "sync": sync_trace.astype(np.uint8),
-                "stim": stim_trace.astype(np.uint8),
                 "time": xd0_time,
                 "fs": nidq_fs
             }
@@ -894,9 +904,13 @@ class ProcessUnit:
 
     def plot_nidaq_signals(self):
         """
-        Plots two charts: one for the photodiode signal and one for the sync pulse signal.
-        Marks detected light_onsets and sync_pulses with vertical lines.
-        Also overlays the middle-20s mean used for detection.
+        Diagnostic plot for isolating photodiode/TTL mismatches. Two panels, both
+        with the detected onsets (red) and offsets (blue) overlaid:
+          1. photodiode signal
+          2. the stim TTL that detection actually consumed (thresholded XA7)
+        so you can see directly where each onset/offset landed relative to the
+        raw TTL pulses. (The sync channel is a separate concern handled by
+        detect_sync_pulses and is deliberately not shown here.)
         """
         if not hasattr(self, 'nidaq_data'):
             print("NIDAQ data has not been loaded. Run load_nidaq() first.")
@@ -913,26 +927,32 @@ class ProcessUnit:
         mid_end = int((total_duration / 2 + 10) * fs)
         middle_mean = np.mean(signal[mid_start:mid_end]) + 0.66*np.std(signal[mid_start:mid_end])
 
+        onsets = self.nidaq_data["light_onsets"]
+        offsets = self.nidaq_data["light_offsets"]
+
         fig, axes = plt.subplots(2, 1, figsize=(12, 6), sharex=True)
 
         # Photodiode plot
         axes[0].plot(time_vector, signal, color='black', label='Photodiode Signal')
         axes[0].axhline(middle_mean, color='orange', linestyle='--', linewidth=1.5, label='Middle Mean (20s)')
-        for onset in self.nidaq_data["light_onsets"]:
+        for onset in onsets:
             axes[0].axvline(onset, color='red', linestyle='dashed', alpha=0.6)
-        for offset in self.nidaq_data["light_offsets"]:
+        for offset in offsets:
             axes[0].axvline(offset, color='blue', linestyle='dashed', alpha=0.6)
-        axes[0].set_title("Photodiode Signal with Light Onsets")
+        axes[0].set_title("Photodiode Signal with Detected Onsets (red) / Offsets (blue)")
         axes[0].set_ylabel("Signal Amplitude")
         axes[0].legend(loc="upper right")
 
-        # Sync pulse plot
-        axes[1].plot(time_vector, self.nidaq_data["sync_pulse"], color='blue', label='Sync Pulse Signal')
-        for pulse in self.nidaq_data["sync_pulses"]:
-            axes[1].axvline(pulse, color='green', linestyle='dashed', alpha=0.6)
-        axes[1].set_title("Sync Pulse Signal with Detected Pulses")
+        # Stim TTL plot: the ingested XA7 signal that actually drives detection.
+        stim_ttl = self.nidaq_data.get("stim_ttl")
+        axes[1].plot(time_vector, stim_ttl, color='purple', label='Stim TTL (thresholded XA7)')
+        for onset in onsets:
+            axes[1].axvline(onset, color='red', linestyle='dashed', alpha=0.6)
+        for offset in offsets:
+            axes[1].axvline(offset, color='blue', linestyle='dashed', alpha=0.6)
+        axes[1].set_title("Stim TTL used for detection (brief pulses; onset/offset markers show pairing)")
         axes[1].set_xlabel("Time (s)")
-        axes[1].set_ylabel("Signal Amplitude")
+        axes[1].set_ylabel("TTL state")
         axes[1].legend(loc="upper right")
 
         plt.tight_layout()
@@ -1779,7 +1799,7 @@ def configure_experiment():
         "rerun": True,
         "sglx_folder": "SGL_DATA",
         "mouse_id": "mouse05",
-        "gate": "1",
+        "gate": "3",
         "probe": "0",
         "skip_sort": True,
         "write_concat": False,
